@@ -1,0 +1,900 @@
+import React, { useEffect, useMemo, useState } from "react";
+import {
+  BatteryCharging,
+  Cloud,
+  CloudDrizzle,
+  CloudRain,
+  CloudSun,
+  MapPin,
+  PhilippinePeso,
+  RefreshCw,
+  Save,
+  Settings,
+  Sun,
+  SunMedium,
+  Zap,
+  Clock,
+  Plus,
+  Trash2,
+} from "lucide-react";
+import {
+  Area,
+  AreaChart,
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Line,
+  LineChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
+
+const TIMEZONE = "Asia/Manila";
+
+const defaultSettings = {
+  setupName: "Christian's Solar Tracker",
+  setupDetails: "Home solar monitoring dashboard",
+  inverterType: "HMX ECO-II 6.2k PLUS Hybrid Off-Grid Inverter",
+  inverterRatingKw: 6.2,
+  panelBrandModel: "Anern ANM-ND620W N-Type Bifacial Dual Glass",
+  panelCount: 4,
+  panelWattage: 620,
+  panelVmp: 40.82,
+  panelImp: 15.19,
+  rate: 12,
+  panelKw: 2.48,
+  efficiency: 0.75,
+  batteryBrandModel: "Dragon Power 48V 200Ah",
+  batteryVoltage: 48,
+  batteryAh: 200,
+  batteryKwh: 9.6,
+  batterySoc: 25,
+  plannedDayLoadKw: 0.6,
+  latitude: 10.2925729,
+  longitude: 123.9884345,
+};
+
+const defaultRows = [
+  { date: "05/08/26", harvest: 7.1, energyRecorded: 4.5 },
+  { date: "05/09/26", harvest: 9.2, energyRecorded: 8.5 },
+  { date: "05/10/26", harvest: 10.35, energyRecorded: 13.5 },
+  { date: "5/11/26: 8:00 PM", harvest: 7.01, energyRecorded: 20 },
+  { date: "5/12/26: 9:30 PM", harvest: 7.12, energyRecorded: 26.22 },
+  { date: "5/13/26: 7:54 PM", harvest: 6.93, energyRecorded: 32 },
+  { date: "5/14/26: 8:11 PM", harvest: 6.82, energyRecorded: 37.2 },
+  { date: "5/15/26: 11:21 PM", harvest: 7.09, energyRecorded: 45.59 },
+  { date: "5/16/26: 8:20 PM", harvest: 8.58, energyRecorded: 51.83 },
+];
+
+const weatherMap = {
+  0: "Clear sky",
+  1: "Mostly clear",
+  2: "Partly cloudy",
+  3: "Overcast",
+  45: "Fog",
+  48: "Rime fog",
+  51: "Light drizzle",
+  53: "Drizzle",
+  55: "Heavy drizzle",
+  61: "Light rain",
+  63: "Rain",
+  65: "Heavy rain",
+  80: "Rain showers",
+  81: "Rain showers",
+  82: "Heavy showers",
+  95: "Thunderstorm",
+  96: "Storm + hail",
+  99: "Storm + hail",
+};
+
+function round(value, digits = 2) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Number(n.toFixed(digits));
+}
+
+function calculatePanelKw(settings) {
+  return round((Number(settings.panelCount) * Number(settings.panelWattage)) / 1000, 3);
+}
+
+function calculateBatteryKwh(settings) {
+  return round((Number(settings.batteryVoltage) * Number(settings.batteryAh)) / 1000, 2);
+}
+
+function buildLoadSteps() {
+  const steps = [];
+  for (let watts = 0; watts <= 6000; watts += 500) {
+    steps.push({ watts, kw: watts / 1000 });
+  }
+  return steps;
+}
+
+function nowManilaStamp() {
+  return new Intl.DateTimeFormat("en-PH", {
+    timeZone: TIMEZONE,
+    year: "2-digit",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  }).format(new Date());
+}
+
+function shortDate(dateText) {
+  const d = new Date(dateText);
+  if (Number.isNaN(d.getTime())) return dateText?.slice(0, 8) || "";
+  return new Intl.DateTimeFormat("en-PH", { month: "short", day: "numeric", timeZone: TIMEZONE }).format(d);
+}
+
+function estimateEffectivePSH(sunshineHours, rainChance) {
+  // Open-Meteo sunshine_duration is bright-sun time, not full-output solar time.
+  // This converts it to a more realistic peak-sun-hour estimate for Cebu conditions.
+  const basePSH = Math.min(sunshineHours * 0.42, 5.5);
+  const rainDerate = rainChance >= 80 ? 0.55 : rainChance >= 60 ? 0.7 : rainChance >= 40 ? 0.82 : 1;
+  return round(basePSH * rainDerate, 2);
+}
+
+function getSunQuality(effectivePSH) {
+  if (effectivePSH >= 4.8) return "Excellent";
+  if (effectivePSH >= 3.5) return "Good";
+  if (effectivePSH >= 2.2) return "Fair";
+  return "Low";
+}
+
+function getWeatherStyle(code) {
+  if ([0, 1].includes(code)) return { icon: <Sun />, className: "sunny" };
+  if ([2, 3].includes(code)) return { icon: <CloudSun />, className: "cloudy" };
+  if ([51, 53, 55].includes(code)) return { icon: <CloudDrizzle />, className: "drizzle" };
+  if ([61, 63, 65, 80, 81, 82].includes(code)) return { icon: <CloudRain />, className: "rain" };
+  if ([95, 96, 99].includes(code)) return { icon: <Zap />, className: "storm" };
+  return { icon: <Cloud />, className: "cloudy" };
+}
+
+function buildAiAnalysis(forecast, settings, totals) {
+  const today = forecast[0];
+  const tomorrow = forecast[1];
+  if (!tomorrow) {
+    return {
+      title: "Waiting for forecast data",
+      message: "Open-Meteo forecast is still loading. The analysis will update automatically once weather data is available.",
+      bullets: [],
+      confidence: 0,
+    };
+  }
+
+  const todayRain = Number(today?.rain ?? tomorrow.rain);
+  const tomorrowRain = Number(tomorrow.rain ?? 0);
+  const effectivePSH = Number(tomorrow.effectivePSH ?? 0);
+  const tomorrowHarvest = Number(tomorrow.expectedHarvest ?? 0);
+  const plannedLoad = Math.max(0, Number(settings.plannedDayLoadKw) || 0);
+  const batterySoc = Math.min(100, Math.max(0, Number(settings.batterySoc || 0)));
+
+  // Battery energy needed from current SOC to 100%.
+  // Estimate charging behavior assuming battery recovery from 25% to 100%
+  // instead of using current displayed SOC directly.
+  const assumedStartSoc = 25;
+  const targetSoc = 100;
+  const batteryNeededKwh = Math.max(
+    0,
+    settings.batteryKwh * ((targetSoc - assumedStartSoc) / 100)
+  );
+
+  // Realistic solar charging power cap.
+  // Your 2.48kW array rarely provides full rated output continuously due to heat, angle, clouds, MPPT/cable losses.
+  // 82% of array size is used as a strong-sun practical ceiling.
+  const clearSkyChargePower = settings.panelKw * 0.82;
+
+  // Weather derate based on effective PSH and rain probability.
+  const weatherPowerFactor = effectivePSH >= 4.8 ? 1 : effectivePSH >= 3.5 ? 0.85 : effectivePSH >= 2.2 ? 0.65 : 0.45;
+  const rainPowerFactor = tomorrowRain >= 80 ? 0.55 : tomorrowRain >= 60 ? 0.7 : tomorrowRain >= 40 ? 0.85 : 1;
+
+  // Practical average charging power during the best solar window.
+  const realisticSolarChargePower = round(clearSkyChargePower * weatherPowerFactor * rainPowerFactor, 2);
+
+  // Daytime load reduces the remaining power available for battery charging.
+  const netChargingPower = round(Math.max(0, realisticSolarChargePower - plannedLoad), 2);
+
+  // Charging time must use kWh needed divided by real net kW charging power.
+  const chargeHours = netChargingPower > 0 ? batteryNeededKwh / netChargingPower : Infinity;
+  const canFullCharge = batteryNeededKwh === 0 || (netChargingPower > 0 && chargeHours <= Math.max(1, effectivePSH + 1));
+
+  const rainText = tomorrowRain < todayRain
+    ? "less likely to rain"
+    : tomorrowRain > todayRain
+      ? "more likely to rain"
+      : "about the same rain chance";
+
+  const sunText = effectivePSH >= 4.8
+    ? "excellent solar charging is expected"
+    : effectivePSH >= 3.5
+      ? "good solar charging is expected"
+      : effectivePSH >= 2.2
+        ? "moderate solar charging is expected"
+        : "weak solar charging is expected";
+
+  let recommendation = "Use normal loads and continue monitoring battery SOC.";
+  if (batteryNeededKwh === 0) {
+    recommendation = "Battery is already full based on the entered SOC. Prioritize using daytime loads while solar is available.";
+  } else if (tomorrowRain <= 40 && effectivePSH >= 3.5 && canFullCharge) {
+    recommendation = "You may maximize battery usage tonight because tomorrow has enough solar potential to recover the battery.";
+  } else if (tomorrowRain >= 70 || effectivePSH < 2.2 || netChargingPower <= 0) {
+    recommendation = "Conserve battery tonight and avoid heavy loads because tomorrow may have weak or insufficient charging.";
+  } else if (!canFullCharge) {
+    recommendation = "Use battery moderately tonight. Tomorrow can recharge part of the battery, but full charge may require lower daytime load.";
+  }
+
+  const chargeText = batteryNeededKwh === 0
+    ? "Battery is already at 100% based on the entered SOC."
+    : netChargingPower <= 0
+      ? `At ${plannedLoad} kW daytime load, there may be no spare solar power left for charging.`
+      : canFullCharge
+        ? `Battery can charge from approximately 25% to 100% in about ${round(chargeHours, 1)} hrs at ${plannedLoad} kW daytime load.`
+        : `At ${plannedLoad} kW daytime load, estimated charging time from 25% to 100% is ${round(chargeHours, 1)} hrs, so full charge may be difficult.`;
+
+  const confidence = Math.min(95, Math.max(55, Math.round(70 + effectivePSH * 4 - tomorrowRain * 0.25)));
+
+  return {
+    title: "AI Suggestion & Analysis",
+    message: `Tomorrow will be ${rainText}, and ${sunText}.`,
+    bullets: [
+      `Expected harvest tomorrow: ${round(tomorrowHarvest, 2)} kWh using ${round(effectivePSH, 2)} effective peak sun hours.`,
+      `Battery energy needed from ${batterySoc}% to 100%: ${round(batteryNeededKwh, 2)} kWh.`,
+      `Realistic solar charging power: about ${realisticSolarChargePower} kW before load, ${netChargingPower} kW after load.`,
+      chargeText,
+      recommendation,
+    ],
+    confidence,
+  };
+}
+
+export default function SolarTrackerApp() {
+  const [settings, setSettings] = useState(() => {
+    const saved = localStorage.getItem("solarTrackerSettings");
+    return saved ? JSON.parse(saved) : defaultSettings;
+  });
+
+  const [draftSettings, setDraftSettings] = useState(settings);
+  const [showSettings, setShowSettings] = useState(false);
+  const [rows, setRows] = useState(() => {
+    const saved = localStorage.getItem("solarTrackerRows");
+    return saved ? JSON.parse(saved) : defaultRows;
+  });
+
+  const [forecast, setForecast] = useState([]);
+  const derivedPanelKw = calculatePanelKw(settings);
+  const [loadingWeather, setLoadingWeather] = useState(false);
+  const [weatherError, setWeatherError] = useState("");
+
+  useEffect(() => localStorage.setItem("solarTrackerRows", JSON.stringify(rows)), [rows]);
+  useEffect(() => localStorage.setItem("solarTrackerSettings", JSON.stringify(settings)), [settings]);
+
+  const calculatedRows = useMemo(() => {
+    return rows.map((row, index) => {
+      const harvest = Number(row.harvest) || 0;
+      const energyRecorded = Number(row.energyRecorded) || 0;
+      const prevEnergy = index > 0 ? Number(rows[index - 1].energyRecorded) || 0 : 0;
+      const energyTotal = Math.max(0, round(energyRecorded - prevEnergy, 2));
+      return {
+        ...row,
+        averageLoad: round(harvest / 24, 4),
+        energyTotal,
+        saving: round(energyTotal * settings.rate, 2),
+        efficiencyPercent: round((harvest / (derivedPanelKw * 5)) * 100, 1),
+      };
+    });
+  }, [rows, settings.rate, derivedPanelKw]);
+
+  const totals = useMemo(() => {
+    const harvest = calculatedRows.reduce((sum, r) => sum + (Number(r.harvest) || 0), 0);
+    const energyTotal = calculatedRows.reduce((sum, r) => sum + (Number(r.energyTotal) || 0), 0);
+    const saving = calculatedRows.reduce((sum, r) => sum + (Number(r.saving) || 0), 0);
+    const days = calculatedRows.filter((r) => Number(r.harvest) > 0 || Number(r.energyRecorded) > 0).length;
+    return {
+      harvest: round(harvest, 2),
+      energyTotal: round(energyTotal, 2),
+      saving: round(saving, 2),
+      days,
+      dailyAverage: days ? round(saving / days, 2) : 0,
+      monthlyProjection: days ? round((saving / days) * 30, 2) : 0,
+      avgHarvest: days ? round(harvest / days, 2) : 0,
+    };
+  }, [calculatedRows]);
+
+  async function fetchWeather() {
+    setLoadingWeather(true);
+    setWeatherError("");
+    try {
+      const url = `https://api.open-meteo.com/v1/forecast?latitude=${settings.latitude}&longitude=${settings.longitude}&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,uv_index_max,sunshine_duration&timezone=Asia%2FManila`;
+      const res = await fetch(url);
+      if (!res.ok) throw new Error("Weather API failed");
+      const data = await res.json();
+      const d = data.daily;
+      const parsed = d.time.map((date, i) => {
+        const sunshineHours = round((d.sunshine_duration?.[i] || 0) / 3600, 2);
+        const rainChance = d.precipitation_probability_max?.[i] || 0;
+        const effectivePSH = estimateEffectivePSH(sunshineHours, rainChance);
+        const expectedHarvest = round(effectivePSH * derivedPanelKw * settings.efficiency, 2);
+        return {
+          date,
+          weatherCode: d.weather_code?.[i],
+          weather: weatherMap[d.weather_code?.[i]] || "Unknown",
+          tempMax: d.temperature_2m_max?.[i],
+          tempMin: d.temperature_2m_min?.[i],
+          rain: rainChance,
+          effectivePSH,
+          uv: d.uv_index_max?.[i],
+          sunshineHours,
+          expectedHarvest,
+          sunQuality: getSunQuality(effectivePSH),
+        };
+      });
+      setForecast(parsed);
+    } catch {
+      setWeatherError("Unable to load Open-Meteo forecast. Check internet connection or browser permissions.");
+    } finally {
+      setLoadingWeather(false);
+    }
+  }
+
+  useEffect(() => {
+    fetchWeather();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settings.latitude, settings.longitude, derivedPanelKw, settings.efficiency]);
+
+  function updateRow(index, key, value) {
+    setRows((prev) => prev.map((row, i) => (i === index ? { ...row, [key]: value } : row)));
+  }
+
+  function addRow() {
+    setRows((prev) => [...prev, { date: nowManilaStamp(), harvest: "", energyRecorded: "" }]);
+  }
+
+  function stampRow(index) {
+    updateRow(index, "date", nowManilaStamp());
+  }
+
+  function saveSettings() {
+  setSettings({
+    ...draftSettings,
+    inverterType: draftSettings.inverterType,
+    inverterRatingKw: Number(draftSettings.inverterRatingKw),
+
+    panelBrandModel: draftSettings.panelBrandModel,
+    panelCount: Number(draftSettings.panelCount),
+    panelWattage: Number(draftSettings.panelWattage),
+    panelVmp: Number(draftSettings.panelVmp),
+    panelImp: Number(draftSettings.panelImp),
+
+    batteryBrandModel: draftSettings.batteryBrandModel,
+    batteryVoltage: Number(draftSettings.batteryVoltage),
+    batteryAh: Number(draftSettings.batteryAh),
+
+    rate: Number(draftSettings.rate),
+
+    panelKw: calculatePanelKw(draftSettings),
+
+    efficiency: Number(draftSettings.efficiency),
+    batteryKwh: calculateBatteryKwh(draftSettings),
+    batterySoc: Number(draftSettings.batterySoc),
+    plannedDayLoadKw: Number(draftSettings.plannedDayLoadKw),
+
+    latitude: Number(draftSettings.latitude),
+    longitude: Number(draftSettings.longitude),
+  });
+
+  setShowSettings(false);
+}
+
+  const todayForecast = forecast[0];
+  const analysisSettings = { ...settings, panelKw: derivedPanelKw };
+  const aiAnalysis = buildAiAnalysis(forecast, analysisSettings, totals);
+
+ const loadPlanningRows = useMemo(() => {
+  const usableBatteryKwh = settings.batteryKwh * 0.75; // 100% down to 25%
+  const batteryNeededKwh = settings.batteryKwh * 0.75; // 25% to 100%
+
+ const weatherFactor = todayForecast
+  ? todayForecast.effectivePSH >= 4.5
+    ? 1
+    : todayForecast.effectivePSH >= 3.5
+      ? 0.85
+      : todayForecast.effectivePSH >= 2.2
+        ? 0.65
+        : 0.45
+  : 1;
+
+const practicalChargePowerKw = derivedPanelKw * settings.efficiency * weatherFactor;
+
+  return buildLoadSteps().map(({ watts, kw }) => {
+    const nightRuntime =
+      kw === 0 ? "No load" : `${round(usableBatteryKwh / kw, 1)} hrs`;
+
+const netChargePower = practicalChargePowerKw - kw;
+
+    const chargeTime =
+      netChargePower <= 0
+        ? "Not charging"
+        : `${round(batteryNeededKwh / netChargePower, 1)} hrs`;
+
+    return {
+      watts,
+      kw,
+      nightRuntime,
+      chargeTime,
+      netChargePower: netChargePower <= 0 ? 0 : round(netChargePower, 2),
+    };
+  });
+}, [
+  settings.batteryKwh,
+  settings.efficiency,
+  derivedPanelKw,
+  todayForecast,
+]);
+
+  return (
+    <div className="app">
+      <style>{css}</style>
+
+      <header className="hero">
+        <div className="heroTop">
+          <div>
+            <div className="badgeWrap">
+  <div className="badge">
+    <SunMedium size={20} />
+    Solar Tracker + Open-Meteo Forecast
+  </div>
+
+  <div className="creatorTag">
+    Created by Engr. Christian Ochea, ECT with Enhanced AI
+  </div>
+</div>
+            <h1>{settings.setupName}</h1>
+            <p>{settings.inverterType} • {settings.panelCount} × {settings.panelWattage}W panels = {derivedPanelKw}kW array • {settings.batteryBrandModel}</p>
+            <p className="coords"><MapPin size={14} /> {settings.latitude}, {settings.longitude} • Asia/Manila</p>
+          </div>
+          <div className="heroButtons">
+            <button className="btn light" onClick={() => { setDraftSettings(settings); setShowSettings(true); }}><Settings size={16} /> Edit Setup</button>
+            <button className="btn light" onClick={fetchWeather}><RefreshCw size={16} /> {loadingWeather ? "Updating" : "Refresh"}</button>
+          </div>
+        </div>
+
+        <div className="summaryGrid">
+          <Summary label="Today" value={todayForecast?.weather || "Loading"} icon={<CloudSun />} />
+          <Summary label="Expected" value={todayForecast ? `${todayForecast.expectedHarvest} kWh` : "--"} icon={<SunMedium />} />
+          <Summary label="Rain" value={todayForecast ? `${todayForecast.rain}%` : "--"} icon={<CloudRain />} />
+          <Summary label="UV" value={todayForecast ? round(todayForecast.uv, 1) : "--"} icon={<Sun />} />
+          <Summary label="Total Harvest" value={`${totals.harvest} kWh`} icon={<Zap />} />
+          <Summary label="Daily Avg" value={`${totals.avgHarvest} kWh`} icon={<SunMedium />} />
+          <Summary label="Savings" value={`₱${totals.saving}`} icon={<PhilippinePeso />} />
+          <Summary label="Avg Savings/Day" value={`₱${totals.dailyAverage}`} icon={<PhilippinePeso />} />
+          <Summary label="30-Day" value={`₱${totals.monthlyProjection}`} icon={<BatteryCharging />} />
+        </div>
+      </header>
+
+      <section className="aiCard">
+<div className="aiLogo animatedSun">
+  <div className="sunFace">
+    ☀️
+  </div>
+
+  <div className="sunGlasses">
+    😎
+  </div>
+</div>
+        <div className="aiText">
+          <h2>{aiAnalysis.title}</h2>
+          <p className="aiMain">{aiAnalysis.message}</p>
+          <ul>
+            {aiAnalysis.bullets.map((item, index) => <li key={index}>{item}</li>)}
+          </ul>
+        </div>
+        <div className="aiGauge">
+          <div className="gaugeCircle">{aiAnalysis.confidence}%</div>
+          <span>Confidence</span>
+        </div>
+      </section>
+
+      {showSettings && (
+        <section className="card settingsCard">
+          <div className="sectionHeader">
+            <div>
+              <h2>Setup Settings</h2>
+              <p>Change system name, details, tariff, location, and solar calculation parameters.</p>
+            </div>
+            <button className="btn primary" onClick={saveSettings}><Save size={16} /> Save Setup</button>
+          </div>
+          <div className="settingsGrid">
+            <Field label="Setup Name" value={draftSettings.setupName} onChange={(v) => setDraftSettings({ ...draftSettings, setupName: v })} />
+            <Field label="Setup Details" value={draftSettings.setupDetails} onChange={(v) => setDraftSettings({ ...draftSettings, setupDetails: v })} />
+            <Field label="Inverter Type/Model" value={draftSettings.inverterType} onChange={(v) => setDraftSettings({ ...draftSettings, inverterType: v })} />
+            <Field label="Inverter Rating kW" type="number" value={draftSettings.inverterRatingKw} onChange={(v) => setDraftSettings({ ...draftSettings, inverterRatingKw: v })} />
+            <Field label="Panel Brand/Model" value={draftSettings.panelBrandModel} onChange={(v) => setDraftSettings({ ...draftSettings, panelBrandModel: v })} />
+            <Field label="Panel Count" type="number" value={draftSettings.panelCount} onChange={(v) => setDraftSettings({ ...draftSettings, panelCount: v })} />
+            <Field label="Panel Wattage" type="number" value={draftSettings.panelWattage} onChange={(v) => setDraftSettings({ ...draftSettings, panelWattage: v })} />
+            <Field label="Panel Vmp" type="number" value={draftSettings.panelVmp} onChange={(v) => setDraftSettings({ ...draftSettings, panelVmp: v })} />
+            <Field label="Panel Imp" type="number" value={draftSettings.panelImp} onChange={(v) => setDraftSettings({ ...draftSettings, panelImp: v })} />
+            <Field label="Battery Brand/Model" value={draftSettings.batteryBrandModel} onChange={(v) => setDraftSettings({ ...draftSettings, batteryBrandModel: v })} />
+            <Field label="Battery Voltage" type="number" value={draftSettings.batteryVoltage} onChange={(v) => setDraftSettings({ ...draftSettings, batteryVoltage: v })} />
+            <Field label="Battery Ah" type="number" value={draftSettings.batteryAh} onChange={(v) => setDraftSettings({ ...draftSettings, batteryAh: v })} />
+            <Field label="PHP/kWh" type="number" value={draftSettings.rate} onChange={(v) => setDraftSettings({ ...draftSettings, rate: v })} />
+            <div className="field calculatedField"><span>Panel kW Auto</span><strong>{calculatePanelKw(draftSettings)} kW</strong><small>Panel Count × Panel Wattage ÷ 1000</small></div>
+            <Field label="Efficiency" type="number" step="0.01" value={draftSettings.efficiency} onChange={(v) => setDraftSettings({ ...draftSettings, efficiency: v })} />
+           <div className="field calculatedField">
+  <span>Battery kWh Auto</span>
+  <strong>{calculateBatteryKwh(draftSettings)} kWh</strong>
+  <small>Battery Voltage × Battery Ah ÷ 1000</small>
+</div>
+            <Field label="Battery SOC %" type="number" value={draftSettings.batterySoc} onChange={(v) => setDraftSettings({ ...draftSettings, batterySoc: v })} />
+            <Field label="Planned Day Load kW" type="number" step="0.1" value={draftSettings.plannedDayLoadKw} onChange={(v) => setDraftSettings({ ...draftSettings, plannedDayLoadKw: v })} />
+            <Field label="Latitude" type="number" value={draftSettings.latitude} onChange={(v) => setDraftSettings({ ...draftSettings, latitude: v })} />
+            <Field label="Longitude" type="number" value={draftSettings.longitude} onChange={(v) => setDraftSettings({ ...draftSettings, longitude: v })} />
+          </div>
+        </section>
+      )}
+
+      <section className="setupInfoCard">
+        <div className="setupInfoHeader">
+          <div>
+            <h2>System Setup</h2>
+            <p>{settings.setupDetails}</p>
+          </div>
+          <button className="btn outline" onClick={() => { setDraftSettings(settings); setShowSettings(true); }}><Settings size={16} /> Edit Setup Details</button>
+        </div>
+        <div className="setupInfoGrid">
+          <InfoBox label="Inverter" value={settings.inverterType} sub={`${settings.inverterRatingKw} kW rating`} />
+          <InfoBox label="Solar Panels" value={`${settings.panelCount} × ${settings.panelWattage}W`} sub={`${settings.panelBrandModel}`} />
+          <InfoBox label="PV Electrical" value={`${derivedPanelKw} kW array`} sub={`Vmp ${settings.panelVmp}V • Imp ${settings.panelImp}A`} />
+          <InfoBox label="Battery" value={settings.batteryBrandModel} sub={`${settings.batteryVoltage}V • ${settings.batteryAh}Ah • ${settings.batteryKwh}kWh`} />
+          <InfoBox label="Calculation" value={`${settings.efficiency * 100}% efficiency`} sub={`₱${settings.rate}/kWh • Load plan ${settings.plannedDayLoadKw}kW`} />
+          <InfoBox label="Location" value={`${settings.latitude}, ${settings.longitude}`} sub="Asia/Manila • Open-Meteo forecast" />
+        </div>
+      </section>
+
+      <section className="metricRow">
+        <Metric label="Total Solar Harvest" value={`${totals.harvest} kWh`} icon={<SunMedium />} tone="orange" />
+        <Metric label="Average Daily Harvest" value={`${totals.avgHarvest} kWh`} icon={<Zap />} tone="blue" />
+        <Metric label="Total Savings" value={`₱${totals.saving}`} icon={<PhilippinePeso />} tone="green" />
+        <Metric label="Average Daily Savings" value={`₱${totals.dailyAverage}`} icon={<PhilippinePeso />} tone="green" />
+        <Metric label="30-Day Projection" value={`₱${totals.monthlyProjection}`} icon={<BatteryCharging />} tone="purple" />
+      </section>
+
+      <section className="chartsGrid">
+        <ChartCard title="Solar Harvest Trend" subtitle="Actual daily kWh production">
+          <ResponsiveContainer width="100%" height={230}>
+            <AreaChart data={calculatedRows.map((r, i) => ({ name: shortDate(r.date) || `Day ${i + 1}`, harvest: Number(r.harvest) || 0 }))}>
+              <defs><linearGradient id="harvestGradient" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#f59e0b" stopOpacity={0.85} /><stop offset="95%" stopColor="#f59e0b" stopOpacity={0.06} /></linearGradient></defs>
+              <CartesianGrid strokeDasharray="3 3" />
+              <XAxis dataKey="name" />
+              <YAxis />
+              <Tooltip />
+              <Area type="monotone" dataKey="harvest" stroke="#f59e0b" fill="url(#harvestGradient)" name="Harvest kWh" />
+            </AreaChart>
+          </ResponsiveContainer>
+        </ChartCard>
+
+        <ChartCard title="Savings Trend" subtitle="Daily peso savings">
+          <ResponsiveContainer width="100%" height={230}>
+            <BarChart data={calculatedRows.map((r, i) => ({ name: shortDate(r.date) || `Day ${i + 1}`, savings: Number(r.saving) || 0 }))}>
+              <CartesianGrid strokeDasharray="3 3" />
+              <XAxis dataKey="name" />
+              <YAxis />
+              <Tooltip />
+              <Bar dataKey="savings" fill="#22c55e" radius={[8, 8, 0, 0]} name="₱ Savings" />
+            </BarChart>
+          </ResponsiveContainer>
+        </ChartCard>
+
+        <ChartCard title="Forecast Harvest + Rain" subtitle="Expected kWh vs rain chance">
+          <ResponsiveContainer width="100%" height={230}>
+            <LineChart data={forecast.map((r) => ({ name: shortDate(r.date), expected: r.expectedHarvest, rain: r.rain }))}>
+              <CartesianGrid strokeDasharray="3 3" />
+              <XAxis dataKey="name" />
+              <YAxis />
+              <Tooltip />
+              <Line type="monotone" dataKey="expected" stroke="#0ea5e9" strokeWidth={3} name="Expected kWh" />
+              <Line type="monotone" dataKey="rain" stroke="#6366f1" strokeWidth={2} name="Rain %" />
+            </LineChart>
+          </ResponsiveContainer>
+        </ChartCard>
+      </section>
+
+
+      <section className="card">
+        <div className="sectionHeader">
+          <div><h2>Daily Solar Log</h2><p>Input white cells. Colored columns calculate automatically.</p></div>
+          <div className="buttonGroup">
+            <button className="btn primary" onClick={addRow}><Plus size={16} /> Add Row + Current Date/Time</button>
+            <button className="btn dark" onClick={() => setRows((prev) => prev.slice(0, -1))}><Trash2 size={16} /> Delete Last</button>
+            <button className="btn outline" onClick={() => setRows(defaultRows)}>Reset Demo</button>
+          </div>
+        </div>
+
+        <div className="tableWrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Date & Time Recorded</th>
+                <th>Solar Harvest (kWh)</th>
+                <th className="yellow">Average Load (kW)</th>
+                <th>Energy Recorded (kWh)</th>
+                <th className="blue">Energy Total (kWh)</th>
+                <th className="green">Solar Efficiency</th>
+                <th className="red">Electricity Saving</th>
+              </tr>
+            </thead>
+            <tbody>
+              {calculatedRows.map((row, index) => (
+                <tr key={index}>
+                  <td className="dateCell">
+                    <input value={row.date} onChange={(e) => updateRow(index, "date", e.target.value)} />
+                    <button className="miniBtn" onClick={() => stampRow(index)} title="Set current date/time"><Clock size={14} /></button>
+                  </td>
+                  <td><input type="number" value={row.harvest} onChange={(e) => updateRow(index, "harvest", e.target.value)} /></td>
+                  <td className="yellow calc">{row.averageLoad}</td>
+                  <td><input type="number" value={row.energyRecorded} onChange={(e) => updateRow(index, "energyRecorded", e.target.value)} /></td>
+                  <td className="blue calc">{row.energyTotal}</td>
+                  <td className="green calc">{row.efficiencyPercent}%</td>
+                  <td className="red calc">₱{row.saving}</td>
+                </tr>
+              ))}
+            </tbody>
+            <tfoot>
+              <tr>
+                <td>TOTAL</td>
+                <td>{totals.harvest}</td>
+                <td>{round(totals.harvest / 24, 4)}</td>
+                <td></td>
+                <td>{totals.energyTotal}</td>
+                <td></td>
+                <td>₱{totals.saving}</td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+      </section>
+
+      <section className="card">
+        <div className="sectionHeader">
+          <div><h2>Open-Meteo Solar Forecast</h2><p>Expected harvest = Effective Peak Sun Hours × Panel kW × Efficiency</p></div>
+          <button className="btn sky" onClick={fetchWeather}><RefreshCw size={16} /> Refresh Forecast</button>
+        </div>
+        {weatherError && <div className="error">{weatherError}</div>}
+        <div className="locationLine"><MapPin size={15} /> Forecast location: {settings.latitude}, {settings.longitude} • Timezone: Asia/Manila</div>
+        <div className="forecastStrip">
+          {forecast.map((day) => {
+            const style = getWeatherStyle(day.weatherCode);
+            return (
+              <div className="forecastCard" key={day.date}>
+                <div className={`forecastTop ${style.className}`}>
+                  <div><strong>{shortDate(day.date)}</strong><span>{day.weather}</span></div>
+                  <div className="weatherIcon">{style.icon}</div>
+                </div>
+                <div className="forecastBody">
+                  <div className="pill rainPill">Rain <b>{day.rain}%</b></div>
+                  <div className="pill uvPill">UV <b>{round(day.uv, 1)}</b></div>
+                  <div className="pill sunPill">PSH <b>{day.effectivePSH}h</b></div>
+                  <div className="pill tempPill">Temp <b>{day.tempMin}–{day.tempMax}°C</b></div>
+                  <div className="harvestBox"><small>Expected Harvest</small><strong>{day.expectedHarvest} kWh</strong><span>{day.sunQuality}</span></div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+      <section className="card planningCard">
+        <div className="sectionHeader">
+        </div>
+<div className="planningGrid">
+  <div className="planningColumn">
+    <div className="subPlanningHeader">
+      <h2>Battery Usage Time</h2>
+      <p>Night runtime uses 75% usable battery reserve.</p>
+    </div>
+
+    <h3>Night Usage: Battery Runtime per Load</h3>
+
+    <div className="miniTableWrap">
+      <table className="miniTable">
+        <thead>
+          <tr><th>Load</th><th>Runtime</th></tr>
+        </thead>
+        <tbody>
+          {loadPlanningRows.map((row) => (
+            <tr key={`night-${row.watts}`}>
+              <td>{row.watts} W</td>
+              <td>{row.nightRuntime}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div className="planningColumn">
+    <div className="subPlanningHeader">
+      <h2>Battery Charging Time</h2>
+      <p>Day charge time estimates charging from 25% to 100% using realistic PV charge power.</p>
+    </div>
+
+    <h3>Day Usage: Battery Charge Time per Load</h3>
+
+    <div className="miniTableWrap">
+      <table className="miniTable">
+        <thead>
+          <tr><th>Load</th><th>Net Charge Power</th><th>25% → 100%</th></tr>
+        </thead>
+        <tbody>
+          {loadPlanningRows.map((row) => (
+            <tr key={`day-${row.watts}`}>
+              <td>{row.watts} W</td>
+              <td>{row.netChargePower} kW</td>
+              <td>{row.chargeTime}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+      </section>
+
+    </div>
+  );
+}
+
+function Summary({ label, value, icon }) {
+  return <div className="summary"><div className="summaryIcon">{icon}</div><div><span>{label}</span><strong>{value}</strong></div></div>;
+}
+
+function InfoBox({ label, value, sub }) {
+  return <div className="infoBox"><span>{label}</span><strong>{value}</strong><small>{sub}</small></div>;
+}
+
+function Metric({ label, value, icon, tone }) {
+  return <div className="metric"><div className={`metricIcon ${tone}`}>{icon}</div><div><span>{label}</span><strong>{value}</strong></div></div>;
+}
+
+function ChartCard({ title, subtitle, children }) {
+  return <div className="card chartCard"><h2>{title}</h2><p>{subtitle}</p>{children}</div>;
+}
+
+function Field({ label, value, onChange, type = "text", step }) {
+  return <label className="field"><span>{label}</span><input type={type} step={step} value={value} onChange={(e) => onChange(e.target.value)} /></label>;
+}
+
+const css = `
+*{box-sizing:border-box}body{margin:0;font-family:Inter,Segoe UI,Arial,sans-serif;background:linear-gradient(180deg,#f8fbff,#ffffff 45%,#f6fbff);color:#111827}.app{min-height:100vh;padding:16px;max-width:1600px;margin:auto}.hero{position:relative;overflow:hidden;border-radius:0 0 28px 28px;padding:18px 20px 22px;background:linear-gradient(180deg,#ffffff,#fffaf0);color:#111827;border:1px solid #e5e7eb;box-shadow:0 8px 24px rgba(15,23,42,.08)}.hero:before{content:"";position:absolute;right:-90px;top:-90px;width:280px;height:280px;border-radius:50%;background:radial-gradient(circle,#fed7aa,transparent 65%);opacity:.65}.heroTop{position:relative;display:flex;gap:18px;justify-content:space-between;align-items:flex-start}.hero h1{font-size:34px;line-height:1;margin:8px 0 8px;font-weight:1000;color:#0f172a}.hero p{margin:4px 0;color:#475569}.coords{display:flex;align-items:center;gap:6px;font-size:13px;color:#64748b}.badge{display:inline-flex;gap:8px;align-items:center;padding:8px 13px;border-radius:14px;background:#fff7ed;color:#ea580c;border:1px solid #fed7aa;font-weight:900;font-size:13px}.heroButtons,.buttonGroup{display:flex;gap:10px;flex-wrap:wrap}.btn{border:0;border-radius:10px;padding:10px 14px;font-weight:900;display:inline-flex;align-items:center;gap:8px;cursor:pointer;box-shadow:0 6px 14px rgba(15,23,42,.1);transition:.15s}.btn:hover{transform:translateY(-1px)}.btn.light{background:#ff7a00;color:white}.btn.primary{background:#ff7a00;color:white}.btn.dark{background:#1e293b;color:white}.btn.outline{background:white;color:#334155;border:1px solid #cbd5e1;box-shadow:none}.btn.sky{background:#0ea5e9;color:white}.summaryGrid{position:relative;margin-top:18px;display:grid;grid-template-columns:repeat(9,minmax(125px,1fr));gap:10px}.summary{min-width:0;display:flex;align-items:center;gap:12px;padding:14px;border-radius:14px;background:#ffffff;border:1px solid #e5e7eb;box-shadow:0 10px 22px rgba(15,23,42,.06)}.summary:nth-child(1){background:linear-gradient(135deg,#fff7ed,#ffffff);border-color:#fed7aa}.summary:nth-child(2){background:linear-gradient(135deg,#eff6ff,#ffffff);border-color:#bfdbfe}.summary:nth-child(3){background:linear-gradient(135deg,#eff6ff,#ffffff);border-color:#bfdbfe}.summary:nth-child(4){background:linear-gradient(135deg,#faf5ff,#ffffff);border-color:#ddd6fe}.summary:nth-child(5){background:linear-gradient(135deg,#fff7ed,#ffffff);border-color:#fed7aa}.summary:nth-child(6){background:linear-gradient(135deg,#f0fdf4,#ffffff);border-color:#bbf7d0}.summary:nth-child(7){background:linear-gradient(135deg,#ecfdf5,#ffffff);border-color:#a7f3d0}.summary:nth-child(8){background:linear-gradient(135deg,#f0f9ff,#ffffff);border-color:#bae6fd}.summaryIcon{width:44px;height:44px;display:grid;place-items:center;border-radius:50%;background:#fff7ed;color:#ff7a00;flex:0 0 auto;border:1px solid #fed7aa}.summary svg{width:24px;height:24px}.summary span,.metric span{display:block;font-size:11px;font-weight:900;letter-spacing:.03em;color:#475569}.summary strong{display:block;font-size:18px;line-height:1.15;color:#0f172a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.setupInfoCard{margin:16px 0;padding:18px;border-radius:14px;background:#ffffff;border:1px solid #e5e7eb;box-shadow:0 8px 22px rgba(15,23,42,.06)}.setupInfoHeader{display:flex;justify-content:space-between;gap:12px;align-items:flex-start;margin-bottom:14px}.setupInfoHeader h2{margin:0;font-size:18px;font-weight:1000;color:#0038b8;text-transform:uppercase}.setupInfoHeader p{margin:3px 0 0;color:#64748b;font-size:13px}.setupInfoGrid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.infoBox{padding:14px;border-radius:12px;background:linear-gradient(135deg,#f8fafc,#ffffff);border:1px solid #e2e8f0}.infoBox span{display:block;font-size:11px;font-weight:1000;text-transform:uppercase;color:#64748b;margin-bottom:5px}.infoBox strong{display:block;font-size:16px;font-weight:1000;color:#0f172a;line-height:1.25}.infoBox small{display:block;margin-top:5px;color:#64748b;font-weight:700;line-height:1.35}
+.aiCard{display:grid;grid-template-columns:auto 1fr auto;gap:22px;align-items:center;margin:16px 0;padding:22px;border-radius:18px;background:linear-gradient(100deg,#f3e8ff 0%,#eff6ff 45%,#f0fdf4 100%);border:1px solid #dbeafe;box-shadow:0 10px 28px rgba(15,23,42,.08)}.aiLogo{width:100px;height:100px;border-radius:24px;display:grid;place-items:center;background:linear-gradient(135deg,#c4b5fd,#93c5fd);color:white;font-size:34px;font-weight:1000;box-shadow:0 12px 24px rgba(99,102,241,.22)}.aiText h2{margin:0 0 8px;font-size:22px;font-weight:1000;color:#6d28d9;text-transform:uppercase}.aiMain{margin:0 0 8px;font-size:20px;font-weight:800;color:#111827}.aiText ul{margin:0;padding-left:20px;color:#334155;line-height:1.6}.aiText li{font-size:15px;font-weight:650}.aiGauge{text-align:center}.gaugeCircle{width:112px;height:112px;border-radius:50%;display:grid;place-items:center;background:conic-gradient(#84cc16 0deg,#f59e0b 325deg,#e2e8f0 325deg);font-size:30px;font-weight:1000;color:#3f6212;box-shadow:inset 0 0 0 13px white}.aiGauge span{display:block;margin-top:8px;font-size:12px;font-weight:900;color:#64748b}.metricRow{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin:16px 0}.metric,.card{background:#ffffff;border:1px solid #e5e7eb;border-radius:14px;box-shadow:0 8px 22px rgba(15,23,42,.06)}.metric{padding:16px;display:flex;align-items:center;gap:14px}.metricIcon{width:58px;height:58px;border-radius:50%;display:grid;place-items:center;color:white;flex:0 0 auto;box-shadow:0 7px 16px rgba(15,23,42,.16)}.metricIcon svg{width:30px;height:30px}.orange{background:linear-gradient(135deg,#fbbf24,#fb923c)}.blue{background:linear-gradient(135deg,#60a5fa,#0ea5e9)}.green{background:linear-gradient(135deg,#22c55e,#16a34a)}.purple{background:linear-gradient(135deg,#38bdf8,#3b82f6)}.metric strong{font-size:24px;line-height:1;color:#0f172a}.card{padding:16px;margin:16px 0}.sectionHeader{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:14px}.sectionHeader h2,.chartCard h2{margin:0;font-size:18px;font-weight:1000;color:#0038b8;text-transform:uppercase}.sectionHeader p,.chartCard p{margin:3px 0 0;color:#64748b;font-size:13px}.settingsGrid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}.field span{display:block;margin-bottom:5px;font-size:11px;font-weight:900;text-transform:uppercase;color:#64748b}.field input,input{width:100%;border:1px solid #d6dee8;border-radius:8px;padding:10px 11px;font-size:14px;outline:none;background:white}.calculatedField{padding:10px 11px;border:1px solid #d6dee8;border-radius:8px;background:#fff7ed}.calculatedField strong{display:block;font-size:17px;color:#c2410c}.calculatedField small{display:block;margin-top:3px;color:#64748b;font-weight:700}.planningGrid{display:grid;grid-template-columns:1fr 1fr;gap:14px}.planningGrid h3{margin:0 0 10px;color:#0f172a;font-size:16px;font-weight:1000}.miniTableWrap{overflow:auto;border:1px solid #dbe3ee;border-radius:12px}.miniTable{min-width:0;width:100%;font-size:13px}.miniTable th{background:#f8fafc;color:#0f172a}.miniTable td,.miniTable th{padding:9px 10px}.miniTable tbody tr:nth-child(even){background:#f8fafc}.field input:focus,input:focus{border-color:#ff7a00;box-shadow:0 0 0 3px rgba(255,122,0,.18)}.chartsGrid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.chartCard{margin:0;min-height:305px}.tableWrap{overflow:auto;border-radius:12px;border:1px solid #dbe3ee}table{border-collapse:collapse;width:100%;min-width:1080px;background:white}th{background:#f8fafc;color:#111827;padding:12px;border:1px solid #e2e8f0;text-align:left;font-size:13px;font-weight:1000}td{border:1px solid #e2e8f0;padding:8px;font-size:13px}td input{padding:8px}.calc{text-align:center;font-weight:900}.yellow{background:#fff3b0!important;color:#1f2937!important}.blue{background:#bfdbfe!important;color:#1e3a8a!important}.green{background:#bbf7d0!important;color:#14532d!important}.red{background:#fecaca!important;color:#7f1d1d!important}tfoot td{
+  background:linear-gradient(135deg,#dcfce7,#bbf7d0);
+  font-weight:1000;
+  font-size:20px;
+  text-transform:uppercase;
+  letter-spacing:.05em;
+  color:#052e16;
+  padding:16px 12px;
+  border-top:3px solid #22c55e;
+}.dateCell{display:flex;gap:6px;align-items:center;min-width:240px}.miniBtn{border:0;background:#ff7a00;color:white;border-radius:8px;width:36px;height:36px;display:grid;place-items:center;cursor:pointer;flex:0 0 auto}.locationLine{display:flex;align-items:center;gap:7px;background:#f0f9ff;border-radius:12px;padding:10px 12px;color:#075985;font-size:13px;font-weight:800;margin-bottom:14px;border:1px solid #bae6fd}.error{padding:10px 12px;border-radius:12px;background:#fee2e2;color:#991b1b;margin-bottom:12px}.forecastStrip{display:flex;gap:12px;overflow-x:auto;padding-bottom:8px}.forecastCard{min-width:210px;border-radius:12px;background:white;border:1px solid #e2e8f0;overflow:hidden;box-shadow:0 8px 18px rgba(15,23,42,.06)}.forecastTop{display:flex;justify-content:space-between;align-items:flex-start;padding:14px;color:#111827;min-height:92px}.forecastTop strong{display:block;font-size:15px}.forecastTop span{display:block;font-size:15px;font-weight:900;margin-top:4px}.weatherIcon{width:48px;height:48px;border-radius:50%;background:rgba(255,255,255,.6);display:grid;place-items:center}.weatherIcon svg{width:30px;height:30px}.sunny{background:linear-gradient(135deg,#fff7ed,#fed7aa)}.sunny .weatherIcon{color:#f97316}.cloudy{background:linear-gradient(135deg,#eff6ff,#dbeafe)}.cloudy .weatherIcon{color:#2563eb}.drizzle{background:linear-gradient(135deg,#eff6ff,#bfdbfe)}.drizzle .weatherIcon{color:#0284c7}.rain{background:linear-gradient(135deg,#dbeafe,#bfdbfe)}.rain .weatherIcon{color:#2563eb}.storm{background:linear-gradient(135deg,#ede9fe,#c4b5fd)}.storm .weatherIcon{color:#7c3aed}.forecastBody{padding:12px;display:grid;grid-template-columns:1fr 1fr;gap:8px}.pill{border-radius:10px;padding:7px;text-align:center;font-size:11px;font-weight:800}.pill b{display:block;font-size:13px;margin-top:2px}.rainPill{background:#dbeafe;color:#1d4ed8}.uvPill{background:#f3e8ff;color:#6d28d9}.sunPill{background:#fff7ed;color:#c2410c}.tempPill{background:#f1f5f9;color:#334155}.harvestBox{grid-column:1/-1;border-radius:12px;background:#fffbeb;border:1px solid #fde68a;text-align:center;padding:10px}.harvestBox small{display:block;color:#92400e;font-weight:900}.harvestBox strong{display:block;font-size:22px;color:#0f172a}.harvestBox span{font-size:12px;color:#92400e;font-weight:900}@media(max-width:1150px){.setupInfoGrid{grid-template-columns:repeat(2,1fr)}.summaryGrid{grid-template-columns:repeat(3,1fr)}.chartsGrid{grid-template-columns:1fr}.settingsGrid{grid-template-columns:repeat(2,1fr)}.metricRow{grid-template-columns:repeat(2,1fr)}.aiCard{grid-template-columns:1fr}.aiLogo{width:76px;height:76px;font-size:24px}.aiGauge{justify-self:start}}@media(max-width:720px){.setupInfoGrid{grid-template-columns:1fr}.setupInfoHeader{flex-direction:column}.planningGrid{grid-template-columns:1fr}.app{padding:10px}.hero{padding:14px;border-radius:18px}.heroTop,.sectionHeader{flex-direction:column}.hero h1{font-size:27px}.summaryGrid{grid-template-columns:repeat(2,1fr)}.summary strong{font-size:14px}.metricRow{grid-template-columns:1fr}.settingsGrid{grid-template-columns:1fr}.card{padding:12px;border-radius:14px}.forecastCard{min-width:205px}.aiMain{font-size:16px}}
+.subSectionTitle{
+  margin-bottom:12px;
+}
+
+.subSectionTitle h2{
+  margin:0;
+  font-size:18px;
+  font-weight:1000;
+  color:#0038b8;
+  text-transform:uppercase;
+}
+
+.subSectionTitle p{
+  margin:3px 0 0;
+  color:#64748b;
+  font-size:13px;
+  font-weight:700;
+}
+.planningGrid{
+  display:grid;
+  grid-template-columns:1fr 1fr;
+  gap:14px;
+  align-items:start;
+}
+
+.planningColumn{
+  display:flex;
+  flex-direction:column;
+}
+
+.subPlanningHeader{
+  min-height:58px;
+  margin-bottom:10px;
+  text-align:center;
+}
+
+.subPlanningHeader h2{
+  margin:0;
+  font-size:18px;
+  font-weight:1000;
+  color:#0038b8;
+  text-transform:uppercase;
+}
+
+.subPlanningHeader p{
+  margin:6px 0 0;
+  color:#64748b;
+  font-size:13px;
+  font-weight:700;
+}
+
+.planningGrid h3{
+  margin:0 0 10px;
+  text-align:center;
+  color:#0f172a;
+  font-size:16px;
+  font-weight:1000;
+}
+.badgeWrap{
+  display:flex;
+  align-items:center;
+  gap:10px;
+  flex-wrap:wrap;
+}
+
+.creatorTag{
+  padding:8px 12px;
+  border-radius:14px;
+  background:#eff6ff;
+  border:1px solid #bfdbfe;
+  color:#1d4ed8;
+  font-size:12px;
+  font-weight:900;
+  letter-spacing:.02em;
+}
+.animatedSun{
+  width:110px;
+  height:110px;
+  border-radius:28px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  position:relative;
+  background:linear-gradient(135deg,#facc15,#fb923c);
+  overflow:hidden;
+  box-shadow:
+    0 12px 24px rgba(251,146,60,.35),
+    inset 0 0 30px rgba(255,255,255,.25);
+
+  animation:sunFloat 3s ease-in-out infinite;
+}
+
+.sunFace{
+  font-size:52px;
+  animation:sunSpin 10s linear infinite;
+}
+
+.sunGlasses{
+  position:absolute;
+  font-size:28px;
+  transform:translateY(2px);
+  animation:glassesBounce 2s ease-in-out infinite;
+}
+
+@keyframes sunFloat{
+  0%{transform:translateY(0px);}
+  50%{transform:translateY(-6px);}
+  100%{transform:translateY(0px);}
+}
+
+@keyframes sunSpin{
+  0%{transform:rotate(0deg);}
+  100%{transform:rotate(360deg);}
+}
+
+@keyframes glassesBounce{
+  0%{transform:translateY(2px);}
+  50%{transform:translateY(-2px);}
+  100%{transform:translateY(2px);}
+}
+`;
