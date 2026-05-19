@@ -23,19 +23,6 @@ import {
   Plus,
   Trash2,
 } from "lucide-react";
-import {
-  Area,
-  AreaChart,
-  Bar,
-  BarChart,
-  CartesianGrid,
-  Line,
-  LineChart,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from "recharts";
 
 const TIMEZONE = "Asia/Manila";
 
@@ -349,6 +336,25 @@ useEffect(() => {
 }, [theme]);
   const [draftSettings, setDraftSettings] = useState(settings);
   const [showSettings, setShowSettings] = useState(false);
+  const [activeToolTab, setActiveToolTab] = useState("batteryTime");
+  const [batteryCalc, setBatteryCalc] = useState({
+    startPercent: 100,
+    finishPercent: 25,
+    loadWatts: 500,
+    batteryAh: defaultSettings.batteryAh,
+    batteryVoltage: defaultSettings.batteryVoltage,
+  });
+  const [solarChargeCalc, setSolarChargeCalc] = useState({
+    panelWattage: defaultSettings.panelWattage,
+    panelCount: defaultSettings.panelCount,
+    loadWhileChargingWatts: 600,
+    batteryAh: defaultSettings.batteryAh,
+    batteryVoltage: defaultSettings.batteryVoltage,
+    startPercent: 25,
+    targetPercent: 100,
+    efficiency: 0.75,
+  });
+
   const [rows, setRows] = useState(() => {
     const saved = localStorage.getItem("solarTrackerRows");
     return saved ? JSON.parse(saved) : defaultRows;
@@ -377,6 +383,15 @@ useEffect(() => {
       };
     });
   }, [rows, settings.rate, derivedPanelKw]);
+
+  const latestSevenSolarRows = useMemo(() => {
+    return calculatedRows.slice(-7).map((r, i) => ({
+      name: shortDate(r.date) || `Day ${i + 1}`,
+      harvest: Number(r.harvest) || 0,
+      saving: Number(r.saving) || 0,
+      efficiency: Number(r.efficiencyPercent) || 0,
+    }));
+  }, [calculatedRows]);
 
   const totals = useMemo(() => {
     const harvest = calculatedRows.reduce((sum, r) => sum + (Number(r.harvest) || 0), 0);
@@ -601,31 +616,114 @@ const hourlySolarRows = useMemo(() => {
   return buildHourlySolarCurve(todayForecast, settings, derivedPanelKw);
 }, [todayForecast, settings, derivedPanelKw]);
 
-const batterySimulationRows = useMemo(() => {
-  let soc = Number(settings.batterySoc) || 25;
-  const batteryKwh = Number(settings.batteryKwh) || 0;
-  const loadKw = Number(settings.plannedDayLoadKw) || 0;
-
-  return hourlySolarRows.map((row) => {
-    const netKwh = row.hourlyKwh - loadKw;
-    const socChange = batteryKwh > 0 ? (netKwh / batteryKwh) * 100 : 0;
-
-    soc = Math.min(100, Math.max(0, soc + socChange));
-
-    return {
-      hour: row.hour,
-      pvKw: row.pvKw,
-      netKwh: round(netKwh, 2),
-      soc: round(soc, 1),
-    };
-  });
-}, [hourlySolarRows, settings.batterySoc, settings.batteryKwh, settings.plannedDayLoadKw]);
-
 const weatherSeverityRows = forecast.slice(0, 7).map((day) => ({
   ...day,
   severity: getWeatherSeverity(day),
 }));
 const systemStatus = getSystemStatus();
+
+const batteryCalcResult = useMemo(() => {
+  const start = Math.min(100, Math.max(0, Number(batteryCalc.startPercent) || 0));
+  const finish = Math.min(100, Math.max(0, Number(batteryCalc.finishPercent) || 0));
+  const loadWatts = Math.max(0, Number(batteryCalc.loadWatts) || 0);
+  const batteryAh = Math.max(0, Number(batteryCalc.batteryAh) || 0);
+  const batteryVoltage = Math.max(0, Number(batteryCalc.batteryVoltage) || 0);
+
+  const totalBatteryKwh = (batteryVoltage * batteryAh) / 1000;
+  const percentDifference = Math.abs(start - finish);
+  const usableEnergyKwh = totalBatteryKwh * (percentDifference / 100);
+  const loadKw = loadWatts / 1000;
+  const hours = loadKw > 0 ? usableEnergyKwh / loadKw : Infinity;
+
+  return {
+    start,
+    finish,
+    loadWatts,
+    totalBatteryKwh: round(totalBatteryKwh, 2),
+    usableEnergyKwh: round(usableEnergyKwh, 2),
+    hours: Number.isFinite(hours) ? round(hours, 2) : Infinity,
+    hhmm: Number.isFinite(hours)
+      ? `${Math.floor(hours)} hr ${Math.round((hours % 1) * 60)} min`
+      : "No load / infinite",
+  };
+}, [batteryCalc]);
+
+const solarChargeCalcResult = useMemo(() => {
+  const panelWattage = Math.max(0, Number(solarChargeCalc.panelWattage) || 0);
+  const panelCount = Math.max(0, Number(solarChargeCalc.panelCount) || 0);
+  const loadWhileChargingWatts = Math.max(0, Number(solarChargeCalc.loadWhileChargingWatts) || 0);
+  const batteryAh = Math.max(0, Number(solarChargeCalc.batteryAh) || 0);
+  const batteryVoltage = Math.max(0, Number(solarChargeCalc.batteryVoltage) || 0);
+  const startPercent = Math.min(100, Math.max(0, Number(solarChargeCalc.startPercent) || 0));
+  const targetPercent = Math.min(100, Math.max(0, Number(solarChargeCalc.targetPercent) || 0));
+  const efficiency = Math.min(1, Math.max(0, Number(solarChargeCalc.efficiency) || 0));
+
+  const totalPanelKw = (panelWattage * panelCount) / 1000;
+  const realisticPanelKw = totalPanelKw * efficiency;
+  const loadKw = loadWhileChargingWatts / 1000;
+  const netChargingKw = Math.max(0, realisticPanelKw - loadKw);
+  const batteryKwh = (batteryVoltage * batteryAh) / 1000;
+  const percentDifference = Math.max(0, targetPercent - startPercent);
+  const energyNeededKwh = batteryKwh * (percentDifference / 100);
+  const hours = netChargingKw > 0 ? energyNeededKwh / netChargingKw : Infinity;
+
+  return {
+    totalPanelKw: round(totalPanelKw, 2),
+    realisticPanelKw: round(realisticPanelKw, 2),
+    netChargingKw: round(netChargingKw, 2),
+    batteryKwh: round(batteryKwh, 2),
+    energyNeededKwh: round(energyNeededKwh, 2),
+    hours: Number.isFinite(hours) ? round(hours, 2) : Infinity,
+    hhmm: Number.isFinite(hours)
+      ? `${Math.floor(hours)} hr ${Math.round((hours % 1) * 60)} min`
+      : "Not charging",
+  };
+}, [solarChargeCalc]);
+
+const batteryCalcChartRows = useMemo(() => {
+  const start = Math.min(100, Math.max(0, Number(batteryCalc.startPercent) || 0));
+  const finish = Math.min(100, Math.max(0, Number(batteryCalc.finishPercent) || 0));
+  const totalHours = Number.isFinite(batteryCalcResult.hours) ? batteryCalcResult.hours : 0;
+
+  const points = [];
+  const steps = 8;
+  for (let i = 0; i <= steps; i += 1) {
+    const progress = i / steps;
+    points.push({
+      label: `${round(totalHours * progress, 1)}h`,
+      hours: round(totalHours * progress, 2),
+      soc: round(start + (finish - start) * progress, 1),
+    });
+  }
+  return points;
+}, [batteryCalc.startPercent, batteryCalc.finishPercent, batteryCalcResult.hours]);
+
+const solarChargeChartRows = useMemo(() => {
+  const start = Math.min(100, Math.max(0, Number(solarChargeCalc.startPercent) || 0));
+  const target = Math.min(100, Math.max(0, Number(solarChargeCalc.targetPercent) || 0));
+  const totalHours = Number.isFinite(solarChargeCalcResult.hours) ? solarChargeCalcResult.hours : 0;
+
+  const points = [];
+  const steps = 8;
+  for (let i = 0; i <= steps; i += 1) {
+    const progress = i / steps;
+    points.push({
+      label: `${round(totalHours * progress, 1)}h`,
+      hours: round(totalHours * progress, 2),
+      soc: round(start + (target - start) * progress, 1),
+    });
+  }
+  return points;
+}, [solarChargeCalc.startPercent, solarChargeCalc.targetPercent, solarChargeCalcResult.hours]);
+
+function updateSolarChargeCalc(key, value) {
+  setSolarChargeCalc((prev) => ({ ...prev, [key]: value }));
+}
+
+function updateBatteryCalc(key, value) {
+  setBatteryCalc((prev) => ({ ...prev, [key]: value }));
+}
+
   return (
  <div className={`app theme-${theme}`}>
       <style>{css}</style>
@@ -743,53 +841,16 @@ const systemStatus = getSystemStatus();
     </div>
   </div>
 
-  <ResponsiveContainer width="100%" height={260}>
-    <AreaChart data={hourlySolarRows}>
-      <defs>
-        <linearGradient id="hourlySolarGradient" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="5%" stopColor="#f59e0b" stopOpacity={0.85} />
-          <stop offset="95%" stopColor="#f59e0b" stopOpacity={0.08} />
-        </linearGradient>
-      </defs>
-      <CartesianGrid strokeDasharray="3 3" />
-      <XAxis dataKey="hour" />
-      <YAxis />
-      <Tooltip />
-      <Area
-        type="monotone"
-        dataKey="pvKw"
-        stroke="#f59e0b"
-        fill="url(#hourlySolarGradient)"
-        name="Estimated PV kW"
-      />
-    </AreaChart>
-  </ResponsiveContainer>
-</section>
-
-<section className="card">
-  <div className="sectionHeader">
-    <div>
-      <h2>Battery SOC Simulation</h2>
-      <p>Estimated daytime battery movement using forecast solar and planned load.</p>
-    </div>
+  <div className="chartBox">
+    <SimpleChart
+      data={hourlySolarRows}
+      xKey="hour"
+      height={260}
+      series={[{ key: "pvKw", label: "Estimated PV kW", color: "#f59e0b", type: "area" }]}
+    />
   </div>
-
-  <ResponsiveContainer width="100%" height={260}>
-    <LineChart data={batterySimulationRows}>
-      <CartesianGrid strokeDasharray="3 3" />
-      <XAxis dataKey="hour" />
-      <YAxis domain={[0, 100]} />
-      <Tooltip />
-      <Line
-        type="monotone"
-        dataKey="soc"
-        stroke="#22c55e"
-        strokeWidth={3}
-        name="Battery SOC %"
-      />
-    </LineChart>
-  </ResponsiveContainer>
 </section>
+
 
 <section className="card">
   <div className="sectionHeader">
@@ -875,45 +936,230 @@ const systemStatus = getSystemStatus();
       </section>
 
       <section className="chartsGrid">
-        <ChartCard title="Solar Harvest Trend" subtitle="Actual daily kWh production">
-          <ResponsiveContainer width="100%" height={230}>
-            <AreaChart data={calculatedRows.map((r, i) => ({ name: shortDate(r.date) || `Day ${i + 1}`, harvest: Number(r.harvest) || 0 }))}>
-              <defs><linearGradient id="harvestGradient" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#f59e0b" stopOpacity={0.85} /><stop offset="95%" stopColor="#f59e0b" stopOpacity={0.06} /></linearGradient></defs>
-              <CartesianGrid strokeDasharray="3 3" />
-              <XAxis dataKey="name" />
-              <YAxis />
-              <Tooltip />
-              <Area type="monotone" dataKey="harvest" stroke="#f59e0b" fill="url(#harvestGradient)" name="Harvest kWh" />
-            </AreaChart>
-          </ResponsiveContainer>
+        <ChartCard title="Solar Harvest Trend" subtitle="Latest 7 days actual kWh production">
+          <div className="chartBox">
+            <SimpleChart
+              data={latestSevenSolarRows}
+              xKey="name"
+              height={260}
+              series={[{ key: "harvest", label: "Harvest kWh", color: "#f59e0b", type: "bar" }]}
+            />
+          </div>
         </ChartCard>
 
         <ChartCard title="Savings Trend" subtitle="Daily peso savings">
-          <ResponsiveContainer width="100%" height={230}>
-            <BarChart data={calculatedRows.map((r, i) => ({ name: shortDate(r.date) || `Day ${i + 1}`, savings: Number(r.saving) || 0 }))}>
-              <CartesianGrid strokeDasharray="3 3" />
-              <XAxis dataKey="name" />
-              <YAxis />
-              <Tooltip />
-              <Bar dataKey="savings" fill="#22c55e" radius={[8, 8, 0, 0]} name="₱ Savings" />
-            </BarChart>
-          </ResponsiveContainer>
+          <div className="chartBox">
+            <SimpleChart
+              data={calculatedRows.map((r, i) => ({ name: shortDate(r.date) || `Day ${i + 1}`, savings: Number(r.saving) || 0 }))}
+              xKey="name"
+              height={260}
+              series={[{ key: "savings", label: "₱ Savings", color: "#22c55e", type: "bar" }]}
+            />
+          </div>
         </ChartCard>
 
         <ChartCard title="Forecast Harvest + Rain" subtitle="Expected kWh vs rain chance">
-          <ResponsiveContainer width="100%" height={230}>
-            <LineChart data={forecast.map((r) => ({ name: shortDate(r.date), expected: r.expectedHarvest, rain: r.rain }))}>
-              <CartesianGrid strokeDasharray="3 3" />
-              <XAxis dataKey="name" />
-              <YAxis />
-              <Tooltip />
-              <Line type="monotone" dataKey="expected" stroke="#0ea5e9" strokeWidth={3} name="Expected kWh" />
-              <Line type="monotone" dataKey="rain" stroke="#6366f1" strokeWidth={2} name="Rain %" />
-            </LineChart>
-          </ResponsiveContainer>
+          <div className="chartBox">
+            <SimpleChart
+              data={forecast.map((r) => ({ name: shortDate(r.date), expected: r.expectedHarvest, rain: r.rain }))}
+              xKey="name"
+              height={260}
+              series={[
+                { key: "expected", label: "Expected kWh", color: "#0ea5e9", type: "line" },
+                { key: "rain", label: "Rain %", color: "#6366f1", type: "line" },
+              ]}
+            />
+          </div>
         </ChartCard>
       </section>
 
+
+      <section className="card toolTabsCard">
+        <div className="sectionHeader">
+          <div>
+            <h2>Battery Calculator Tools</h2>
+            <p>Estimate battery remaining time from one SOC level to another using your selected load.</p>
+          </div>
+        </div>
+
+        <div className="tabButtons">
+          <button
+            className={`tabButton ${activeToolTab === "batteryTime" ? "active" : ""}`}
+            onClick={() => setActiveToolTab("batteryTime")}
+          >
+            Battery Remaining Time
+          </button>
+          <button
+            className={`tabButton ${activeToolTab === "solarCharge" ? "active" : ""}`}
+            onClick={() => setActiveToolTab("solarCharge")}
+          >
+            Solar Charging Time
+          </button>
+        </div>
+
+        {activeToolTab === "batteryTime" && (
+          <div className="batteryCalcGrid">
+            <div className="batteryCalcInputs">
+              <Field
+                label="Starting Battery %"
+                type="number"
+                value={batteryCalc.startPercent}
+                onChange={(v) => updateBatteryCalc("startPercent", v)}
+              />
+              <Field
+                label="Finish Battery %"
+                type="number"
+                value={batteryCalc.finishPercent}
+                onChange={(v) => updateBatteryCalc("finishPercent", v)}
+              />
+              <Field
+                label="Load Watts"
+                type="number"
+                value={batteryCalc.loadWatts}
+                onChange={(v) => updateBatteryCalc("loadWatts", v)}
+              />
+              <Field
+                label="Battery Capacity Ah"
+                type="number"
+                value={batteryCalc.batteryAh}
+                onChange={(v) => updateBatteryCalc("batteryAh", v)}
+              />
+              <Field
+                label="Battery Voltage"
+                type="number"
+                value={batteryCalc.batteryVoltage}
+                onChange={(v) => updateBatteryCalc("batteryVoltage", v)}
+              />
+            </div>
+
+            <div className="batteryCalcResult">
+              <h3>Estimated Remaining Time</h3>
+              <strong>{batteryCalcResult.hhmm}</strong>
+              <p>
+                Battery energy from {batteryCalcResult.start}% to {batteryCalcResult.finish}%:
+                <b> {batteryCalcResult.usableEnergyKwh} kWh</b>
+              </p>
+              <p>
+                Total battery capacity:
+                <b> {batteryCalcResult.totalBatteryKwh} kWh</b>
+              </p>
+              <p>
+                Load:
+                <b> {batteryCalcResult.loadWatts} W</b>
+              </p>
+              <small>
+                Formula: Battery kWh × SOC difference ÷ Load kW. This is an estimate and does not include inverter losses unless you reduce usable capacity manually.
+              </small>
+            </div>
+
+            <div className="calculatorChartCard">
+              <h3>Battery SOC Over Time</h3>
+              <div className="chartBox smallChartBox">
+                <SimpleChart
+                  data={batteryCalcChartRows}
+                  xKey="label"
+                  yMax={100}
+                  height={230}
+                  series={[{ key: "soc", label: "Battery SOC %", color: "#f97316", type: "line" }]}
+                />
+              </div>
+            </div>
+          </div>
+        )}
+
+        {activeToolTab === "solarCharge" && (
+          <div className="batteryCalcGrid">
+            <div className="batteryCalcInputs solarChargeInputs">
+              <Field
+                label="Solar Panel Wattage"
+                type="number"
+                value={solarChargeCalc.panelWattage}
+                onChange={(v) => updateSolarChargeCalc("panelWattage", v)}
+              />
+              <Field
+                label="Number of Panels"
+                type="number"
+                value={solarChargeCalc.panelCount}
+                onChange={(v) => updateSolarChargeCalc("panelCount", v)}
+              />
+              <Field
+                label="Load While Charging (W)"
+                type="number"
+                value={solarChargeCalc.loadWhileChargingWatts}
+                onChange={(v) => updateSolarChargeCalc("loadWhileChargingWatts", v)}
+              />
+              <Field
+                label="Battery Capacity Ah"
+                type="number"
+                value={solarChargeCalc.batteryAh}
+                onChange={(v) => updateSolarChargeCalc("batteryAh", v)}
+              />
+              <Field
+                label="Battery Voltage"
+                type="number"
+                value={solarChargeCalc.batteryVoltage}
+                onChange={(v) => updateSolarChargeCalc("batteryVoltage", v)}
+              />
+              <Field
+                label="Starting Battery %"
+                type="number"
+                value={solarChargeCalc.startPercent}
+                onChange={(v) => updateSolarChargeCalc("startPercent", v)}
+              />
+              <Field
+                label="Target Charging %"
+                type="number"
+                value={solarChargeCalc.targetPercent}
+                onChange={(v) => updateSolarChargeCalc("targetPercent", v)}
+              />
+              <Field
+                label="Charging Efficiency"
+                type="number"
+                step="0.01"
+                value={solarChargeCalc.efficiency}
+                onChange={(v) => updateSolarChargeCalc("efficiency", v)}
+              />
+            </div>
+
+            <div className="batteryCalcResult">
+              <h3>Estimated Solar Charging Time</h3>
+              <strong>{solarChargeCalcResult.hhmm}</strong>
+              <p>
+                Energy needed:
+                <b> {solarChargeCalcResult.energyNeededKwh} kWh</b>
+              </p>
+              <p>
+                Panel array:
+                <b> {solarChargeCalcResult.totalPanelKw} kW</b>
+              </p>
+              <p>
+                Realistic charge power before load:
+                <b> {solarChargeCalcResult.realisticPanelKw} kW</b>
+              </p>
+              <p>
+                Net charging power after load:
+                <b> {solarChargeCalcResult.netChargingKw} kW</b>
+              </p>
+              <small>
+                Formula: Battery kWh × SOC difference ÷ (panel kW × efficiency − load kW). If load is equal or higher than solar charging power, result becomes Not charging.
+              </small>
+            </div>
+
+            <div className="calculatorChartCard">
+              <h3>Charging SOC Over Time</h3>
+              <div className="chartBox smallChartBox">
+                <SimpleChart
+                  data={solarChargeChartRows}
+                  xKey="label"
+                  yMax={100}
+                  height={230}
+                  series={[{ key: "soc", label: "Battery SOC %", color: "#22c55e", type: "area" }]}
+                />
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
 
       <section className="card">
         <div className="sectionHeader">
@@ -1081,7 +1327,123 @@ function Field({ label, value, onChange, type = "text", step }) {
   return <label className="field"><span>{label}</span><input type={type} step={step} value={value} onChange={(e) => onChange(e.target.value)} /></label>;
 }
 
+function SimpleChart({ data = [], xKey = "name", series = [], yMax = null, height = 260 }) {
+  const safeData = Array.isArray(data) ? data : [];
+  const width = 900;
+  const pad = { top: 18, right: 24, bottom: 54, left: 54 };
+  const chartW = width - pad.left - pad.right;
+  const chartH = height - pad.top - pad.bottom;
+  const values = [];
+
+  safeData.forEach((row) => {
+    series.forEach((s) => values.push(Number(row[s.key]) || 0));
+  });
+
+  const maxValue = yMax ?? Math.max(1, Math.ceil(Math.max(...values, 1) * 1.2));
+  const yScale = (value) => pad.top + chartH - ((Number(value) || 0) / maxValue) * chartH;
+  const xScale = (index) => {
+    if (safeData.length <= 1) return pad.left + chartW / 2;
+    return pad.left + (index / (safeData.length - 1)) * chartW;
+  };
+
+  const gridTicks = [0, 0.25, 0.5, 0.75, 1];
+
+  return (
+    <div className="simpleChartWrap">
+      <svg className="simpleChartSvg" viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" role="img">
+        <rect x="0" y="0" width={width} height={height} rx="14" fill="#ffffff" />
+
+        {gridTicks.map((tick) => {
+          const y = pad.top + chartH - tick * chartH;
+          const value = round(maxValue * tick, 1);
+          return (
+            <g key={tick}>
+              <line x1={pad.left} x2={width - pad.right} y1={y} y2={y} stroke="#dbe3ee" strokeDasharray="5 5" />
+              <text x={pad.left - 10} y={y + 4} textAnchor="end" fontSize="12" fill="#64748b">{value}</text>
+            </g>
+          );
+        })}
+
+        <line x1={pad.left} x2={pad.left} y1={pad.top} y2={pad.top + chartH} stroke="#94a3b8" />
+        <line x1={pad.left} x2={width - pad.right} y1={pad.top + chartH} y2={pad.top + chartH} stroke="#94a3b8" />
+
+        {series.map((serie, sIndex) => {
+          const color = serie.color || "#0ea5e9";
+          if (serie.type === "bar") {
+            const barGap = 8;
+            const slot = chartW / Math.max(1, safeData.length);
+            const barW = Math.max(12, Math.min(44, slot * 0.52));
+            return (
+              <g key={serie.key}>
+                {safeData.map((row, i) => {
+                  const value = Number(row[serie.key]) || 0;
+                  const x = pad.left + i * slot + slot / 2 - barW / 2;
+                  const y = yScale(value);
+                  const h = pad.top + chartH - y;
+                  return (
+                    <rect
+                      key={`${serie.key}-${i}`}
+                      x={x + sIndex * barGap}
+                      y={y}
+                      width={barW}
+                      height={Math.max(1, h)}
+                      rx="8"
+                      fill={color}
+                      opacity="0.92"
+                    >
+                      <title>{`${row[xKey]}: ${value}`}</title>
+                    </rect>
+                  );
+                })}
+              </g>
+            );
+          }
+
+          const points = safeData.map((row, i) => `${xScale(i)},${yScale(row[serie.key])}`).join(" ");
+          const areaPoints = `${pad.left},${pad.top + chartH} ${points} ${xScale(Math.max(0, safeData.length - 1))},${pad.top + chartH}`;
+          return (
+            <g key={serie.key}>
+              {serie.type === "area" && safeData.length > 0 && (
+                <polygon points={areaPoints} fill={color} opacity="0.18" />
+              )}
+              <polyline points={points} fill="none" stroke={color} strokeWidth="5" strokeLinecap="round" strokeLinejoin="round" />
+              {safeData.map((row, i) => (
+                <circle key={`${serie.key}-dot-${i}`} cx={xScale(i)} cy={yScale(row[serie.key])} r="6" fill="#ffffff" stroke={color} strokeWidth="4">
+                  <title>{`${row[xKey]}: ${row[serie.key]}`}</title>
+                </circle>
+              ))}
+            </g>
+          );
+        })}
+
+        {safeData.map((row, i) => {
+          const show = safeData.length <= 8 || i % Math.ceil(safeData.length / 6) === 0;
+          if (!show) return null;
+          return (
+            <text
+              key={`x-${i}`}
+              x={xScale(i)}
+              y={height - 24}
+              textAnchor="middle"
+              fontSize="12"
+              fill="#475569"
+            >
+              {String(row[xKey]).slice(0, 10)}
+            </text>
+          );
+        })}
+      </svg>
+      <div className="simpleLegend">
+        {series.map((s) => (
+          <span key={s.key}><i style={{ background: s.color }} />{s.label || s.key}</span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 const css = `
+.simpleChartWrap{width:100%;height:100%;min-height:inherit;display:flex;flex-direction:column}.simpleChartSvg{width:100%;height:calc(100% - 24px);min-height:210px;display:block;background:#fff;border-radius:12px}.simpleLegend{display:flex;gap:14px;flex-wrap:wrap;align-items:center;justify-content:center;margin-top:6px;font-size:12px;font-weight:900;color:#475569}.simpleLegend span{display:inline-flex;align-items:center;gap:6px}.simpleLegend i{width:12px;height:12px;border-radius:999px;display:inline-block}.simpleChartSvg text{font-family:Inter,Segoe UI,Arial,sans-serif}.simpleChartSvg polyline,.simpleChartSvg polygon,.simpleChartSvg rect,.simpleChartSvg circle{vector-effect:non-scaling-stroke}
 *{box-sizing:border-box}body{margin:0;font-family:Inter,Segoe UI,Arial,sans-serif;background:linear-gradient(180deg,#f8fbff,#ffffff 45%,#f6fbff);color:#111827}.app{min-height:100vh;padding:16px;max-width:1600px;margin:auto}.hero{position:relative;overflow:hidden;border-radius:0 0 28px 28px;padding:18px 20px 22px;background:linear-gradient(180deg,#ffffff,#fffaf0);color:#111827;border:1px solid #e5e7eb;box-shadow:0 8px 24px rgba(15,23,42,.08)}.hero:before{content:"";position:absolute;right:-90px;top:-90px;width:280px;height:280px;border-radius:50%;background:radial-gradient(circle,#fed7aa,transparent 65%);opacity:.65}.heroTop{position:relative;display:flex;gap:18px;justify-content:space-between;align-items:flex-start}.hero h1{font-size:34px;line-height:1;margin:8px 0 8px;font-weight:1000;color:#0f172a}.hero p{margin:4px 0;color:#475569}.coords{display:flex;align-items:center;gap:6px;font-size:13px;color:#64748b}.badge{display:inline-flex;gap:8px;align-items:center;padding:8px 13px;border-radius:14px;background:#fff7ed;color:#ea580c;border:1px solid #fed7aa;font-weight:900;font-size:13px}.heroButtons,.buttonGroup{display:flex;gap:10px;flex-wrap:wrap}.btn{border:0;border-radius:10px;padding:10px 14px;font-weight:900;display:inline-flex;align-items:center;gap:8px;cursor:pointer;box-shadow:0 6px 14px rgba(15,23,42,.1);transition:.15s}.btn:hover{transform:translateY(-1px)}.btn.light{background:#ff7a00;color:white}.btn.primary{background:#ff7a00;color:white}.btn.dark{background:#1e293b;color:white}.btn.outline{background:white;color:#334155;border:1px solid #cbd5e1;box-shadow:none}.btn.sky{background:#0ea5e9;color:white}.summaryGrid{position:relative;margin-top:18px;display:grid;grid-template-columns:repeat(9,minmax(125px,1fr));gap:10px}.summary{min-width:0;display:flex;align-items:center;gap:12px;padding:14px;border-radius:14px;background:#ffffff;border:1px solid #e5e7eb;box-shadow:0 10px 22px rgba(15,23,42,.06)}.summary:nth-child(1){background:linear-gradient(135deg,#fff7ed,#ffffff);border-color:#fed7aa}.summary:nth-child(2){background:linear-gradient(135deg,#eff6ff,#ffffff);border-color:#bfdbfe}.summary:nth-child(3){background:linear-gradient(135deg,#eff6ff,#ffffff);border-color:#bfdbfe}.summary:nth-child(4){background:linear-gradient(135deg,#faf5ff,#ffffff);border-color:#ddd6fe}.summary:nth-child(5){background:linear-gradient(135deg,#fff7ed,#ffffff);border-color:#fed7aa}.summary:nth-child(6){background:linear-gradient(135deg,#f0fdf4,#ffffff);border-color:#bbf7d0}.summary:nth-child(7){background:linear-gradient(135deg,#ecfdf5,#ffffff);border-color:#a7f3d0}.summary:nth-child(8){background:linear-gradient(135deg,#f0f9ff,#ffffff);border-color:#bae6fd}.summaryIcon{width:44px;height:44px;display:grid;place-items:center;border-radius:50%;background:#fff7ed;color:#ff7a00;flex:0 0 auto;border:1px solid #fed7aa}.summary svg{width:24px;height:24px}.summary span,.metric span{display:block;font-size:11px;font-weight:900;letter-spacing:.03em;color:#475569}.summary strong{display:block;font-size:18px;line-height:1.15;color:#0f172a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.setupInfoCard{margin:16px 0;padding:18px;border-radius:14px;background:#ffffff;border:1px solid #e5e7eb;box-shadow:0 8px 22px rgba(15,23,42,.06)}.setupInfoHeader{display:flex;justify-content:space-between;gap:12px;align-items:flex-start;margin-bottom:14px}.setupInfoHeader h2{margin:0;font-size:18px;font-weight:1000;color:#0038b8;text-transform:uppercase}.setupInfoHeader p{margin:3px 0 0;color:#64748b;font-size:13px}.setupInfoGrid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.infoBox{padding:14px;border-radius:12px;background:linear-gradient(135deg,#f8fafc,#ffffff);border:1px solid #e2e8f0}.infoBox span{display:block;font-size:11px;font-weight:1000;text-transform:uppercase;color:#64748b;margin-bottom:5px}.infoBox strong{display:block;font-size:16px;font-weight:1000;color:#0f172a;line-height:1.25}.infoBox small{display:block;margin-top:5px;color:#64748b;font-weight:700;line-height:1.35}
 .aiCard{display:grid;grid-template-columns:auto 1fr auto;gap:22px;align-items:center;margin:16px 0;padding:22px;border-radius:18px;background:linear-gradient(100deg,#f3e8ff 0%,#eff6ff 45%,#f0fdf4 100%);border:1px solid #dbeafe;box-shadow:0 10px 28px rgba(15,23,42,.08)}.aiLogo{width:100px;height:100px;border-radius:24px;display:grid;place-items:center;background:linear-gradient(135deg,#c4b5fd,#93c5fd);color:white;font-size:34px;font-weight:1000;box-shadow:0 12px 24px rgba(99,102,241,.22)}.aiText h2{margin:0 0 8px;font-size:22px;font-weight:1000;color:#6d28d9;text-transform:uppercase}.aiMain{margin:0 0 8px;font-size:20px;font-weight:800;color:#111827}.aiText ul{margin:0;padding-left:20px;color:#334155;line-height:1.6}.aiText li{font-size:15px;font-weight:650}.aiGauge{text-align:center}.gaugeCircle{width:112px;height:112px;border-radius:50%;display:grid;place-items:center;background:conic-gradient(#84cc16 0deg,#f59e0b 325deg,#e2e8f0 325deg);font-size:30px;font-weight:1000;color:#3f6212;box-shadow:inset 0 0 0 13px white}.aiGauge span{display:block;margin-top:8px;font-size:12px;font-weight:900;color:#64748b}.metricRow{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin:16px 0}.metric,.card{background:#ffffff;border:1px solid #e5e7eb;border-radius:14px;box-shadow:0 8px 22px rgba(15,23,42,.06)}.metric{padding:16px;display:flex;align-items:center;gap:14px}.metricIcon{width:58px;height:58px;border-radius:50%;display:grid;place-items:center;color:white;flex:0 0 auto;box-shadow:0 7px 16px rgba(15,23,42,.16)}.metricIcon svg{width:30px;height:30px}.orange{background:linear-gradient(135deg,#fbbf24,#fb923c)}.blue{background:linear-gradient(135deg,#60a5fa,#0ea5e9)}.green{background:linear-gradient(135deg,#22c55e,#16a34a)}.purple{background:linear-gradient(135deg,#38bdf8,#3b82f6)}.metric strong{font-size:24px;line-height:1;color:#0f172a}.card{padding:16px;margin:16px 0}.sectionHeader{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:14px}.sectionHeader h2,.chartCard h2{margin:0;font-size:18px;font-weight:1000;color:#0038b8;text-transform:uppercase}.sectionHeader p,.chartCard p{margin:3px 0 0;color:#64748b;font-size:13px}.settingsGrid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}.field span{display:block;margin-bottom:5px;font-size:11px;font-weight:900;text-transform:uppercase;color:#64748b}.field input,input{width:100%;border:1px solid #d6dee8;border-radius:8px;padding:10px 11px;font-size:14px;outline:none;background:white}.calculatedField{padding:10px 11px;border:1px solid #d6dee8;border-radius:8px;background:#fff7ed}.calculatedField strong{display:block;font-size:17px;color:#c2410c}.calculatedField small{display:block;margin-top:3px;color:#64748b;font-weight:700}.planningGrid{display:grid;grid-template-columns:1fr 1fr;gap:14px}.planningGrid h3{margin:0 0 10px;color:#0f172a;font-size:16px;font-weight:1000}.miniTableWrap{overflow:auto;border:1px solid #dbe3ee;border-radius:12px}.miniTable{min-width:0;width:100%;font-size:13px}.miniTable th{background:#f8fafc;color:#0f172a}.miniTable td,.miniTable th{padding:9px 10px}.miniTable tbody tr:nth-child(even){background:#f8fafc}.field input:focus,input:focus{border-color:#ff7a00;box-shadow:0 0 0 3px rgba(255,122,0,.18)}.chartsGrid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.chartCard{margin:0;min-height:305px}.tableWrap{overflow:auto;border-radius:12px;border:1px solid #dbe3ee}table{border-collapse:collapse;width:100%;min-width:1080px;background:white}th{background:#f8fafc;color:#111827;padding:12px;border:1px solid #e2e8f0;text-align:left;font-size:13px;font-weight:1000}td{border:1px solid #e2e8f0;padding:8px;font-size:13px}td input{padding:8px}.calc{text-align:center;font-weight:900}.yellow{background:#fff3b0!important;color:#1f2937!important}.blue{background:#bfdbfe!important;color:#1e3a8a!important}.green{background:#bbf7d0!important;color:#14532d!important}.red{background:#fecaca!important;color:#7f1d1d!important}tfoot td{
   background:linear-gradient(135deg,#dcfce7,#bbf7d0);
@@ -1540,4 +1902,8 @@ const css = `
     grid-template-columns:1fr;
   }
 }
+
+/* Mobile + new battery calculator improvements */
+.chartBox{width:100%;height:280px;min-height:280px;position:relative;display:block;background:#ffffff;border-radius:12px}.smallChartBox{height:230px;min-height:230px;margin-top:8px}.chartBox .recharts-responsive-container{width:100%!important;height:100%!important;min-height:100%!important}.chartBox svg{overflow:visible}.chartBox .recharts-surface{overflow:visible}.chartBox .recharts-cartesian-grid line{stroke:#dbe3ee!important}.chartBox .recharts-line-curve{stroke-opacity:1!important;stroke-width:4px!important}.chartBox .recharts-area-curve{stroke-opacity:1!important;stroke-width:4px!important}.chartBox .recharts-area-area{fill-opacity:.65!important}.chartBox .recharts-bar-rectangle path{fill-opacity:1!important;opacity:1!important}.calculatorChartCard{grid-column:1 / -1;border:1px solid #e2e8f0;background:#ffffff;border-radius:16px;padding:14px}.calculatorChartCard h3{margin:0 0 8px;color:#0038b8;font-size:15px;text-transform:uppercase}.toolTabsCard{overflow:hidden}.tabButtons{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px}.tabButton{border:1px solid #cbd5e1;background:#fff;border-radius:12px;padding:10px 14px;font-weight:900;color:#334155;cursor:pointer}.tabButton.active{background:#ff7a00;color:#fff;border-color:#ff7a00}.batteryCalcGrid{display:grid;grid-template-columns:1.3fr .7fr;gap:14px;align-items:stretch}.batteryCalcInputs{display:grid;grid-template-columns:repeat(5,1fr);gap:12px}.solarChargeInputs{grid-template-columns:repeat(4,1fr)}.batteryCalcResult{border-radius:16px;background:linear-gradient(135deg,#fff7ed,#eff6ff);border:1px solid #fed7aa;padding:16px;display:flex;flex-direction:column;justify-content:center}.batteryCalcResult h3{margin:0 0 8px;color:#0038b8;font-size:16px;text-transform:uppercase}.batteryCalcResult strong{font-size:34px;font-weight:1000;color:#c2410c;line-height:1.1}.batteryCalcResult p{margin:6px 0;color:#334155;font-weight:700}.batteryCalcResult small{margin-top:8px;color:#64748b;font-weight:700;line-height:1.4}.recharts-wrapper{max-width:100%}@media(max-width:900px){.batteryCalcGrid{grid-template-columns:1fr}.batteryCalcInputs{grid-template-columns:repeat(2,1fr)}.summaryGrid{grid-template-columns:repeat(2,minmax(0,1fr))!important}.chartsGrid{grid-template-columns:1fr!important}.metricRow{grid-template-columns:1fr!important}.heroButtons{width:100%}.heroButtons .btn{flex:1;justify-content:center}.flowDiagram{overflow-x:auto;justify-content:flex-start}.tableWrap,.miniTableWrap{max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch}}@media(max-width:520px){.app{padding:8px!important}.hero{padding:12px!important}.hero h1{font-size:22px!important}.summary{padding:10px;gap:8px}.summaryIcon{width:34px!important;height:34px!important}.summary strong{font-size:13px!important}.summary span{font-size:9px!important}.batteryCalcInputs{grid-template-columns:1fr}.batteryCalcResult strong{font-size:28px}.sectionHeader{gap:8px}.buttonGroup{width:100%}.buttonGroup .btn{width:100%;justify-content:center}table{font-size:12px}.forecastCard{min-width:185px!important}.aiCard{padding:14px!important}.aiText h2{font-size:17px!important}.aiMain{font-size:15px!important}}
+
 `;
